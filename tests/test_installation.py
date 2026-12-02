@@ -13,7 +13,7 @@ class Installer(unittest.TestCase):
         for bad in ('', 'x'*32, 'a'*31, 'a'*33):
             with self.assertRaises(ValueError): sb.validate_id(bad)
         manifest=json.loads((ROOT/'kraken-catcher/manifest.json').read_text())
-        self.assertEqual(manifest['version'],'2.0')
+        self.assertEqual(manifest['version'],'2.1')
         self.assertNotIn('key',manifest)
     @unittest.skipIf(os.name=='nt','Linux registration test')
     def test_registration_does_not_modify_profiles(self):

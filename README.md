@@ -1,4 +1,4 @@
-# Kraken Video Catcher 2.0
+# Kraken Video Catcher 2.1
 
 Extensión de navegador para detectar, organizar y guardar vídeos propios, de libre distribución o que tengas autorización para descargar.
 
@@ -17,9 +17,11 @@ Kraken reúne varios motores multimedia en una misma interfaz. Selecciona autom�
 
 ## Instalación
 
-Descarga y descomprime el ZIP de la versión 2.0. Sigue la guía [installs.md](installs.md), que explica cómo cargar la extensión y registrar el Native Host sin conocimientos previos.
+Descarga y descomprime el ZIP de la versión 2.1. Sigue la guía [installs.md](installs.md), que explica cómo cargar la extensión y registrar el Native Host sin conocimientos previos.
 
 ## Novedades
+
+Consulta [CAMBIOS_2.1.md](CAMBIOS_2.1.md) para la corrección de almacenamiento temporal.
 
 Consulta [CAMBIOS_2.0.md](CAMBIOS_2.0.md) para conocer los cambios acumulados y las limitaciones conocidas.
 

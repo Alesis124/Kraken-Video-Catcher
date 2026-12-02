@@ -1,4 +1,4 @@
-# Cómo instalar Kraken Video Catcher 2.0
+# Cómo instalar Kraken Video Catcher 2.1
 
 Esta guía está pensada para quienes nunca han instalado una extensión manualmente. No necesitas saber programar.
 
@@ -8,7 +8,7 @@ Kraken consta de una extensión para el navegador y un pequeño programa auxilia
 
 - Usa un ordenador con Windows o Linux y un navegador compatible de escritorio (por ejemplo, Brave, Chrome o Edge).
 - Necesitas conexión a Internet para descargar las dependencias que falten y espacio libre para la instalación y los vídeos.
-- Descarga el archivo `Kraken-Video-Catcher-v2.0.zip` desde la sección Releases del repositorio cuando esté publicado.
+- Descarga el archivo `Kraken-Video-Catcher-v2.1.zip` desde la sección Releases del repositorio cuando esté publicado.
 - Descomprime el ZIP completo en una carpeta que puedas conservar. No ejecutes archivos desde dentro del ZIP.
 
 En Windows puedes hacer clic derecho sobre el ZIP y seleccionar **Extraer todo**. En Linux puedes utilizar el gestor de archivos y seleccionar **Extraer aquí**.
@@ -16,7 +16,7 @@ En Windows puedes hacer clic derecho sobre el ZIP y seleccionar **Extraer todo**
 Dentro de la carpeta encontrarás:
 
 ```text
-Kraken-Video-Catcher-v2.0/
+Kraken-Video-Catcher-v2.1/
 ├── install.bat
 ├── install.sh
 ├── kraken-catcher/

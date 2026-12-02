@@ -6,7 +6,7 @@ Programa nativo (Native Messaging Host) para la extension "Kraken Video
 Catcher". Se conecta por stdin/stdout con el navegador, recibe la URL del
 m3u8 (+ cabeceras ya capturadas por la extension), descarga y desencripta
 los segmentos a una carpeta temporal, pide al usuario donde guardar el MP4
-final, lo genera con ffmpeg y borra la carpeta temporal si todo fue bien.
+final, lo genera con ffmpeg y borra la carpeta temporal al terminar el trabajo.
 
 Requisitos: pip install requests pycryptodome
 """
@@ -465,54 +465,49 @@ class KrakenHostApp:
             if not HAS_CRYPTO:
                 raise RuntimeError('Stream cifrado y falta pycryptodome (pip install pycryptodome)')
 
-        tmp_dir = os.path.join(tempfile.gettempdir(), 'KrakenCatcher', f'{safe_name(filename)}_{job_id}')
-        os.makedirs(tmp_dir, exist_ok=True)
-        merged_path = os.path.join(tmp_dir, 'merged.ts')
+        with tempfile.TemporaryDirectory(prefix='hls-legacy-', dir=staging_root()) as tmp_dir:
+            merged_path = os.path.join(tmp_dir, 'merged.ts')
 
-        with open(merged_path, 'wb') as out_f:
-            for i, seg in enumerate(segments):
-                if cancel_event.is_set():
-                    raise Cancelled()
-                data, last_err = None, None
-                for attempt in range(3):
-                    try:
-                        resp = sess.get(seg['url'], timeout=30); resp.raise_for_status()
-                        data = resp.content
-                        break
-                    except Exception as e:
-                        last_err = e
-                        if attempt < 2:
-                            time.sleep(0.8 * (attempt + 1))
-                if data is None:
-                    raise RuntimeError(f'Segmento {i + 1}: {last_err}')
+            with open(merged_path, 'wb') as out_f:
+                for i, seg in enumerate(segments):
+                    if cancel_event.is_set():
+                        raise Cancelled()
+                    data, last_err = None, None
+                    for attempt in range(3):
+                        try:
+                            resp = sess.get(seg['url'], timeout=30); resp.raise_for_status()
+                            data = resp.content
+                            break
+                        except Exception as e:
+                            last_err = e
+                            if attempt < 2:
+                                time.sleep(0.8 * (attempt + 1))
+                    if data is None:
+                        raise RuntimeError(f'Segmento {i + 1}: {last_err}')
 
-                if key_bytes:
-                    iv = iv_template if iv_template else i.to_bytes(16, 'big')
-                    data = pkcs7_unpad(AES.new(key_bytes, AES.MODE_CBC, iv).decrypt(data))
+                    if key_bytes:
+                        iv = iv_template if iv_template else i.to_bytes(16, 'big')
+                        data = pkcs7_unpad(AES.new(key_bytes, AES.MODE_CBC, iv).decrypt(data))
 
-                out_f.write(data)
-                progress(i + 1, total, f'{i + 1}/{total} segmentos')
+                    out_f.write(data)
+                    progress(i + 1, total, f'{i + 1}/{total} segmentos')
 
-        progress(total, total, 'Elige dónde guardar el MP4...')
-        suggested = safe_name(filename).rsplit('.', 1)[0] + '.mp4'
-        save_path = self.request_save_path(job_id, suggested)
-        if not save_path:
-            raise Cancelled()
+            progress(total, total, 'Elige dónde guardar el MP4...')
+            suggested = safe_name(filename).rsplit('.', 1)[0] + '.mp4'
+            save_path = self.request_save_path(job_id, suggested)
+            if not save_path:
+                raise Cancelled()
 
-        total_duration = sum((s.get('duration') or 0) for s in segments) or None
+            total_duration = sum((s.get('duration') or 0) for s in segments) or None
 
-        if FFMPEG_PATH:
-            self.run_ffmpeg_with_progress(merged_path, save_path, total_duration, progress)
-            final_path = save_path
-        else:
-            final_path = os.path.splitext(save_path)[0] + '.ts'
-            shutil.move(merged_path, final_path)
-
+            if FFMPEG_PATH:
+                self.run_ffmpeg_with_progress(merged_path, save_path, total_duration, progress)
+                final_path = save_path
+            else:
+                final_path = os.path.splitext(save_path)[0] + '.ts'
+                shutil.move(merged_path, final_path)
         send_message({'type': 'DONE', 'jobId': job_id, 'outputPath': final_path})
         self.job_finished(job_id, True, f'Guardado: {final_path}')
-
-        # Solo se borra la carpeta temporal si TODO fue bien
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     @staticmethod
     def _fmt_time(secs):
@@ -640,8 +635,8 @@ class KrakenHostApp:
             if not target or cancel_event.is_set():
                 raise Cancelled()
             move_completed(staged, target, cancel_event)
-            send_message({'type': 'DONE', 'jobId': job_id, 'outputPath': target})
-            self.job_finished(job_id, True, f'Guardado: {target}')
+        send_message({'type': 'DONE', 'jobId': job_id, 'outputPath': target})
+        self.job_finished(job_id, True, f'Guardado: {target}')
 
     # -------- DASH: ffmpeg descarga y combina audio + vídeo --------
     def download_dash(self, msg, cancel_event):
@@ -720,8 +715,8 @@ class KrakenHostApp:
             if not target or cancel_event.is_set():
                 raise Cancelled()
             move_completed(staged, target, cancel_event)
-            send_message({'type':'DONE', 'jobId':job_id, 'outputPath':target})
-            self.job_finished(job_id, True, f'Guardado: {target}')
+        send_message({'type':'DONE', 'jobId':job_id, 'outputPath':target})
+        self.job_finished(job_id, True, f'Guardado: {target}')
 
     def download_youtube(self, msg, cancel_event):
         job_id=msg['jobId']
@@ -764,8 +759,8 @@ class KrakenHostApp:
             target=self.request_save_path(job_id,filename)
             if not target or cancel_event.is_set(): raise Cancelled()
             move_completed(staged,target,cancel_event)
-            send_message({'type':'DONE','jobId':job_id,'outputPath':target})
-            self.job_finished(job_id,True,'Guardado: '+target)
+        send_message({'type':'DONE','jobId':job_id,'outputPath':target})
+        self.job_finished(job_id,True,'Guardado: '+target)
 
     # -------- archivo directo (no HLS) --------
     def download_direct(self, msg, cancel_event):
@@ -784,33 +779,31 @@ class KrakenHostApp:
         sess = requests.Session()
         sess.headers.update({k: v for k, v in headers.items() if v})
 
-        tmp_dir = os.path.join(tempfile.gettempdir(), 'KrakenCatcher', f'{safe_name(filename)}_{job_id}')
-        os.makedirs(tmp_dir, exist_ok=True)
-        tmp_path = os.path.join(tmp_dir, safe_name(filename))
+        with tempfile.TemporaryDirectory(prefix='direct-legacy-', dir=staging_root()) as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, safe_name(filename))
 
-        progress(0, 0, 'Iniciando descarga...')
-        with sess.get(url, stream=True, timeout=30) as r:
-            r.raise_for_status()
-            total = int(r.headers.get('content-length') or 0)
-            loaded = 0
-            with open(tmp_path, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if cancel_event.is_set():
-                        raise Cancelled()
-                    if chunk:
-                        f.write(chunk)
-                        loaded += len(chunk)
-                        progress(loaded, total, 'Descargando...')
+            progress(0, 0, 'Iniciando descarga...')
+            with sess.get(url, stream=True, timeout=30) as r:
+                r.raise_for_status()
+                total = int(r.headers.get('content-length') or 0)
+                loaded = 0
+                with open(tmp_path, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if cancel_event.is_set():
+                            raise Cancelled()
+                        if chunk:
+                            f.write(chunk)
+                            loaded += len(chunk)
+                            progress(loaded, total, 'Descargando...')
 
-        progress(loaded, loaded, 'Elige dónde guardar...')
-        save_path = self.request_save_path(job_id, safe_name(filename))
-        if not save_path:
-            raise Cancelled()
+            progress(loaded, loaded, 'Elige dónde guardar...')
+            save_path = self.request_save_path(job_id, safe_name(filename))
+            if not save_path:
+                raise Cancelled()
 
-        shutil.move(tmp_path, save_path)
+            shutil.move(tmp_path, save_path)
         send_message({'type': 'DONE', 'jobId': job_id, 'outputPath': save_path})
         self.job_finished(job_id, True, f'Guardado: {save_path}')
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def on_close(self):
         self.root.destroy()

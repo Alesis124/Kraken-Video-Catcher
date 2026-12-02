@@ -17,7 +17,7 @@ check || { echo 'Dependencias incompletas; comprueba el gestor de paquetes.'; ex
 cd "$DIR"
 if [[ ! -x .venv/bin/python ]]; then python3 -m venv --system-site-packages .venv; fi
 if ! .venv/bin/python -c 'import requests, Crypto.Cipher.AES, yt_dlp'; then
-  .venv/bin/python -m pip install --disable-pip-version-check requests pycryptodome 'yt-dlp[default]'
+  .venv/bin/python -m pip install --no-cache-dir --disable-pip-version-check requests pycryptodome 'yt-dlp[default]'
 fi
 .venv/bin/python youtube_engine.py
 if ! node -e "if(require('./node_modules/libav.js/package.json').version !== '6.11.9') process.exit(1)" 2>/dev/null; then

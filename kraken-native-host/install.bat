@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 echo ============================================
-echo  Kraken Video Catcher 2.0 - Instalador unico
+echo  Kraken Video Catcher 2.1 - Instalador unico
 echo ============================================
 call :refreshpath
 
@@ -43,7 +43,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -c "import requests, Crypto.Cipher.AES, yt_dlp" >nul 2>nul
 if errorlevel 1 (
-  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check requests pycryptodome "yt-dlp[default]"
+  ".venv\Scripts\python.exe" -m pip install --no-cache-dir --disable-pip-version-check requests pycryptodome "yt-dlp[default]"
   if errorlevel 1 goto failed
 )
 ".venv\Scripts\python.exe" youtube_engine.py

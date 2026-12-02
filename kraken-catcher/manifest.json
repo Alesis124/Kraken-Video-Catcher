@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kraken Video Catcher",
-  "version": "2.0",
+  "version": "2.1",
   "description": "Captura y descarga streams de video",
   "permissions": [
     "webRequest",
