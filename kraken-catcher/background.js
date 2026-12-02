@@ -1,3 +1,4 @@
+importScripts("lib/engine-router.js", "lib/presentation-state.js");
 // ── DETECTION ─────────────────────────────────────────────────────────────────
 const SKIP_EXT  = /\.(jpg|jpeg|png|gif|webp|svg|ico|ttf|woff2?|eot|otf|css|map|html?)(\?.*)?$/i;
 const SKIP_PATH = /\/(assets|fonts|css|images?|img|static|thumbnails?|thumb|favicon|recaptcha)\//i;
@@ -26,6 +27,13 @@ function isVideoDomain(url) {
   catch{return false;}
 }
 function isTS(url){ return /\.ts(\?|$)/i.test(url); }
+function isMPD(url){return /\.mpd(?:[?#]|$)/i.test(url);}
+function isSegment(url, ct='') {
+  const path=new URL(url).pathname;
+  return /(?:^|\/)(?:init(?:ialization)?|fragment|chunk|segment|seg)[-_\d]/i.test(path) ||
+    /\.(?:m4s|m4a|aac|cmfv|cmfa|ts)(?:$)/i.test(path) ||
+    /audio\/mp4/i.test(ct);
+}
 function isM3U8(url){ return /\.m3u8/i.test(url.split('?')[0]); }
 
 // ── STATE ─────────────────────────────────────────────────────────────────────
@@ -34,16 +42,25 @@ let capturedByTab = {};
 let domainCookies = {};   // hostname -> cookie string
 let domainHeaders = {};   // hostname -> {referer, origin, user-agent}
 
+// Group only explicit master/index siblings, preserving unrelated media.
+function groupCaptures(entries) { return KrakenPresentation.group(entries); }
+const qualityInflight=new Map();
+function refreshBadge(tabId){const n=groupCaptures(capturedByTab[tabId]||[]).length;chrome.action.setBadgeText({text:n?String(n):'',tabId}).catch(()=>{});}
+function clearUI(tabId){const prefix=`ui_${tabId}_`;chrome.storage.session.get(null).then(data=>chrome.storage.session.remove(Object.keys(data).filter(k=>k.startsWith(prefix)))).catch(()=>{});}
+
 function saveCapture(tabId, url, contentType, requestType) {
   if (!capturedByTab[tabId]) capturedByTab[tabId]=[];
-  if (isTS(url)) return;
+  if (KrakenPresentation.isAuxiliary({url,contentType}) || isTS(url) || isSegment(url,contentType)) return;
+  // Mantener las listas de reproducción, no sus cientos de fragmentos.
+  if (/\.(?:mpd|m3u8)(?:[?#]|$)/i.test(url) === false &&
+      /\/(?:dash|hls)\//i.test(url) && !/\.mp4(?:[?#]|$)/i.test(url)) return;
   if (capturedByTab[tabId].some(e=>e.url===url)) return;
   const entry={url,contentType:contentType||'?',requestType,
                timestamp:Date.now(),time:new Date().toLocaleTimeString('es-ES')};
   capturedByTab[tabId].unshift(entry);
   if (capturedByTab[tabId].length>30) capturedByTab[tabId].pop();
   chrome.storage.local.set({[`tab_${tabId}`]:capturedByTab[tabId]});
-  chrome.action.setBadgeText({text:String(capturedByTab[tabId].length),tabId});
+  chrome.action.setBadgeText({text:String(groupCaptures(capturedByTab[tabId]).length),tabId});
   chrome.action.setBadgeBackgroundColor({color:'#e53e3e',tabId});
 }
 
@@ -257,158 +274,23 @@ function buildZip(files){
 
 let cancelFlags={};
 let activeDownloads={};
+// El popup se destruye al perder el foco. La verdad del progreso vive aquí y en storage.
+chrome.storage.local.get(null, data=>{
+  for(const [key,value] of Object.entries(data)) {
+    if(key.startsWith('download_') && value?.dlId) activeDownloads[value.dlId]=value;
+    if(key.startsWith('tab_') && Array.isArray(value)) capturedByTab[Number(key.slice(4))]=value;
+  }
+});
 
 function notify(dlId,data) {
   if (activeDownloads[dlId]) Object.assign(activeDownloads[dlId],data);
-  chrome.runtime.sendMessage({type:'DOWNLOAD_PROGRESS',dlId,...data}).catch(()=>{});
+  if(activeDownloads[dlId]) {
+    chrome.storage.local.set({[`download_${dlId}`]:{...activeDownloads[dlId],dlId}});
+  }
+  chrome.runtime.sendMessage({type:'DOWNLOAD_PROGRESS',dlId,...(activeDownloads[dlId]||{}),...data}).catch(()=>{});
 }
 
 const ZIP_PART_BYTES=150*1024*1024;
-
-async function downloadHLS(dlId, m3u8Url, tabId, filename) {
-  notify(dlId,{loaded:0,total:0,statusText:'Leyendo playlist...',done:false});
-
-  const r1=await bgFetch(m3u8Url);
-  if (!r1.ok) throw new Error(`M3U8 HTTP ${r1.status}`);
-  const text1=await r1.text();
-  let parsed=parseM3U8(text1,m3u8Url);
-  let variantUrl=m3u8Url;
-
-  if (parsed.isMaster) {
-    if (!parsed.bestVariantUrl) throw new Error('Master sin variantes');
-    const r2=await bgFetch(parsed.bestVariantUrl);
-    if (!r2.ok) throw new Error(`Variant HTTP ${r2.status}`);
-    variantUrl=parsed.bestVariantUrl;
-    parsed=parseM3U8(await r2.text(),variantUrl);
-  }
-
-  if (!parsed.segments.length) throw new Error('Sin segmentos');
-  const total=parsed.segments.length;
-  notify(dlId,{loaded:0,total,statusText:`0 / ${total} segmentos`,done:false});
-
-  const folder=`KrakenCatcher/${safeName((filename||'video').replace(/\.mp4$/i,''))}`;
-  const segFilenames=parsed.segments.map((s,i)=>`seg${String(i+1).padStart(5,'0')}.ts`);
-
-  let keyEntry=null;
-  if (parsed.key && parsed.key.uri) {
-    try {
-      const keyUrl=parsed.key.uri.startsWith('http')?parsed.key.uri:new URL(parsed.key.uri,variantUrl).href;
-      const kr=await bgFetch(keyUrl);
-      if (kr.ok) keyEntry={name:'key.bin',data:new Uint8Array(await kr.arrayBuffer())};
-    } catch(e){ console.warn('[KC] No se pudo descargar la key de cifrado:',e); }
-  }
-
-  const durations=parsed.segments.map(s=>s.duration||10);
-  const maxDur=Math.ceil(Math.max(...durations));
-  const m3u8Lines=['#EXTM3U','#EXT-X-VERSION:3',`#EXT-X-TARGETDURATION:${maxDur||10}`,'#EXT-X-MEDIA-SEQUENCE:0'];
-  if (parsed.key && keyEntry) {
-    let keyLine=`#EXT-X-KEY:METHOD=${parsed.key.method||'AES-128'},URI="${keyEntry.name}"`;
-    if (parsed.key.iv) keyLine+=`,IV=${parsed.key.iv}`;
-    m3u8Lines.push(keyLine);
-  }
-  parsed.segments.forEach((s,i)=>{ m3u8Lines.push(`#EXTINF:${(s.duration||10).toFixed(3)},`); m3u8Lines.push(segFilenames[i]); });
-  m3u8Lines.push('#EXT-X-ENDLIST');
-  const playlistEntry={name:'playlist.m3u8',data:new TextEncoder().encode(m3u8Lines.join('\n'))};
-
-  let batch=[], batchBytes=0, partNum=0, lastDlId=null;
-
-  async function flushBatch(extraEntries=[]) {
-    if (batch.length===0 && extraEntries.length===0) return;
-    partNum++;
-    notify(dlId,{loaded:Math.min(partNum*1,total),total,statusText:`Guardando parte ${partNum} (.zip)...`,done:false});
-    const zipBytes=buildZip([...batch,...extraEntries]);
-    const partName=`${folder}/parte_${String(partNum).padStart(2,'0')}.zip`;
-    lastDlId=await downloadToFile(bytesToDataUrl(zipBytes),partName);
-    batch=[]; batchBytes=0;
-  }
-
-  for (let i=0;i<parsed.segments.length;i++) {
-    if (cancelFlags[dlId]) {
-      notify(dlId,{loaded:i,total,cancelled:true,error:'Cancelado',done:false}); return;
-    }
-
-    let data=null,lastErr=null;
-    for (let attempt=0;attempt<3;attempt++) {
-      try {
-        const resp=await bgFetch(parsed.segments[i].url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        data=new Uint8Array(await resp.arrayBuffer());
-        break;
-      } catch(e){lastErr=e;if(attempt<2)await new Promise(r=>setTimeout(r,800*(attempt+1)));}
-    }
-    if (!data) throw new Error(`Seg ${i+1}: ${lastErr?.message}`);
-
-    batch.push({name:segFilenames[i],data});
-    batchBytes+=data.byteLength;
-    notify(dlId,{loaded:i+1,total,statusText:`${i+1}/${total} segmentos · parte ${partNum+1}`,done:false});
-
-    if (batchBytes>=ZIP_PART_BYTES) await flushBatch();
-  }
-
-  const extras=[playlistEntry]; if (keyEntry) extras.push(keyEntry);
-  await flushBatch(extras);
-
-  let folderPath=folder;
-  try {
-    const [item]=await chrome.downloads.search({id:lastDlId});
-    if (item?.filename) folderPath=item.filename.replace(/[\\/][^\\/]+$/,'');
-  } catch{}
-
-  const isWindowsPath=folderPath.includes('\\');
-  const sep=isWindowsPath?'\\':'/';
-  const playlistPath=`${folderPath}${sep}playlist.m3u8`;
-  const outName=(filename||'video').replace(/\.mp4$/i,'')+'.mp4';
-  const ffmpegCmd=`ffmpeg -allowed_extensions ALL -i "${playlistPath}" -c copy "${outName}"`;
-  // Windows: PowerShell. Linux/macOS: POSIX shell with unzip.
-  const extractHint=isWindowsPath
-    ? `Get-ChildItem "${folderPath}" -Filter parte_*.zip | ForEach-Object { Expand-Archive $_.FullName -DestinationPath "${folderPath}" -Force }`
-    : `cd "${folderPath}" && for f in parte_*.zip; do unzip -o "$f"; done`;
-  const extractLabel=isWindowsPath?'PowerShell':'shell';
-
-  notify(dlId,{loaded:total,total,done:true,statusText:`¡${partNum} parte(s) .zip guardada(s)!`,localPath:folderPath,ffmpegCmd,extractHint,extractLabel});
-}
-
-async function downloadDirect(dlId, url, tabId, filename) {
-  notify(dlId,{loaded:0,total:0,statusText:'Iniciando descarga...',done:false});
-
-  const HEADER_NAME_MAP={referer:'Referer',origin:'Origin','user-agent':'User-Agent','accept-language':'Accept-Language'};
-  const hdrs=getHeaders(url);
-  const headerArray=Object.entries(hdrs)
-    .filter(([k,v])=>v && k.toLowerCase()!=='cookie') // cookie la maneja Chrome solo
-    .map(([name,value])=>({name:HEADER_NAME_MAP[name]||name,value}));
-
-  const downloadId=await new Promise((resolve,reject)=>{
-    chrome.downloads.download({url,filename,headers:headerArray,saveAs:false,conflictAction:'overwrite'},(id)=>{
-      if (chrome.runtime.lastError||id===undefined) reject(new Error(chrome.runtime.lastError?.message||'No se pudo iniciar la descarga'));
-      else resolve(id);
-    });
-  });
-
-  await new Promise((resolve,reject)=>{
-    const poll=setInterval(async ()=>{
-      if (cancelFlags[dlId]) {
-        clearInterval(poll);
-        try{ await chrome.downloads.cancel(downloadId); }catch{}
-        notify(dlId,{cancelled:true,error:'Cancelado',done:false});
-        resolve(); return;
-      }
-      try {
-        const [item]=await chrome.downloads.search({id:downloadId});
-        if (!item) return;
-        if (item.state==='complete') {
-          clearInterval(poll);
-          notify(dlId,{loaded:item.totalBytes||item.fileSize||1,total:item.totalBytes||item.fileSize||1,done:true,statusText:'¡Completado!',localPath:item.filename});
-          resolve();
-        } else if (item.state==='interrupted') {
-          clearInterval(poll);
-          reject(new Error('Descarga interrumpida: '+(item.error||'?')));
-        } else {
-          notify(dlId,{loaded:item.bytesReceived||0,total:item.totalBytes||0,done:false,statusText:'Descargando...'});
-        }
-      } catch{}
-    },600);
-  });
-}
 
 const NATIVE_HOST_ID='com.krakencatcher.host';
 let activeNativePorts={};
@@ -417,7 +299,7 @@ function tryNativeDownload(dlId, payload, onProgress) {
   return new Promise((resolve,reject)=>{
     let port;
     try { port=chrome.runtime.connectNative(NATIVE_HOST_ID); }
-    catch(e){ reject(Object.assign(new Error('NO_NATIVE_HOST'),{code:'NO_NATIVE_HOST'})); return; }
+    catch(e){ reject(Object.assign(new Error('NO_NATIVE_HOST'),{code:'NO_NATIVE_HOST',detail:e.message})); return; }
 
     let gotAny=false, settled=false;
     function finish(fn,arg){ if(settled) return; settled=true; try{port.disconnect();}catch{} delete activeNativePorts[dlId]; fn(arg); }
@@ -434,82 +316,170 @@ function tryNativeDownload(dlId, payload, onProgress) {
       const reason=chrome.runtime.lastError?.message||'';
       finish(reject, gotAny
         ? new Error('Se perdió la conexión con el host nativo: '+reason)
-        : Object.assign(new Error('NO_NATIVE_HOST'),{code:'NO_NATIVE_HOST'}));
+        : Object.assign(new Error('NO_NATIVE_HOST'),{code:'NO_NATIVE_HOST',detail:reason}));
     });
     activeNativePorts[dlId]=port;
     port.postMessage(payload);
   });
 }
 
-async function startDownload(tabId,url,filename,dlId) {
+let webCreating;
+async function ensureWebDocument(){
+ if(await chrome.offscreen.hasDocument())return;
+ if(!webCreating)webCreating=chrome.offscreen.createDocument({url:'offscreen.html',reasons:['BLOBS'],justification:'Procesar HLS fMP4 y MPEG-TS estándar y guardar el archivo multimedia'}).finally(()=>{webCreating=null;});
+ await webCreating;
+}
+const webPorts={};
+async function downloadWebMedia(dlId,url,filename,direct=false){
+ try{await ensureWebDocument();}catch(e){throw Object.assign(e,{code:'WEB_PREFLIGHT'});}
+ return new Promise((resolve,reject)=>{
+  const port=chrome.runtime.connect({name:'kraken-web-hls'});webPorts[dlId]=port;let settled=false,downloadId=null;
+  const finish=(err,result)=>{if(settled)return;settled=true;delete webPorts[dlId];try{port.disconnect();}catch{};err?reject(err):resolve(result);};
+  port.onDisconnect.addListener(()=>finish(Error('Motor web desconectado')));
+  port.onMessage.addListener(async m=>{
+   if(m.type==='progress')notify(dlId,{loaded:m.total>0?Math.min(m.loaded,m.total):m.loaded,total:m.total,unit:direct||m.phase==='libav'?'bytes':'media_seconds',statusText:direct?'Descargando MP4 (almacenamiento privado)':m.phase==='libav'?'Procesando con LibAV WASM':m.engine==='mux.js MPEG-TS'?'Motor web MPEG-TS / mux.js':'Motor web HLS',metrics:m.metrics||null,etaSeconds:m.metrics?.etaSeconds??null,mediaSpeed:m.metrics?.mediaSpeed??null,done:false});
+   if(m.type==='notice')notify(dlId,{loaded:0,total:0,statusText:m.message,done:false});
+   if(m.type==='error')finish(Object.assign(Error(m.message),{code:m.code||'WEB_PREFLIGHT',cancelled:m.cancelled}));
+   if(m.type==='ready')try{
+    if(!(direct?['MP4 directo']:['LibAV WASM','mux.js MPEG-TS']).includes(m.engine))throw Error('Resultado de motor inesperado');
+    if(cancelFlags[dlId])throw Object.assign(Error('Cancelado'),{cancelled:true});
+    notify(dlId,{loaded:99,total:100,unit:'percent',statusText:'Archivo listo. Elige dónde guardar…',etaSeconds:null,metrics:null,done:false});
+    downloadId=await chrome.downloads.download({url:m.url,filename:safeName(filename).replace(/\.mp4$/i,'')+'.mp4',saveAs:true,conflictAction:'uniquify'});
+    for(;;){if(cancelFlags[dlId]){await chrome.downloads.cancel(downloadId).catch(()=>{});throw Object.assign(Error('Cancelado'),{cancelled:true});}const [item]=await chrome.downloads.search({id:downloadId});if(!item||item.state==='interrupted')throw Error('Guardado interrumpido');if(item.state==='complete'){finish(null,{localPath:item.filename,engine:m.engine||'HLS fMP4',engineWarning:m.engineWarning});break;}await new Promise(r=>setTimeout(r,500));}
+   }catch(e){finish(e);}
+  });
+  port.postMessage({type:'start',url,direct});
+ });
+}
+
+async function startDownload(tabId,url,filename,dlId,captureUrl=url,duration=0,authorized=false) {
   cancelFlags[dlId]=false;
-  activeDownloads[dlId]={tabId,loaded:0,total:0,done:false};
+  activeDownloads[dlId]={tabId,url,captureUrl,filename,dlId,startedAt:Date.now(),loaded:0,total:0,done:false};
   notify(dlId,{loaded:0,total:0,statusText:'Iniciando...',done:false});
 
-  const isHLS=isM3U8(url);
-  const hdrs=getHeaders(url);
-
   try {
-    const result=await tryNativeDownload(dlId,{
-      type: isHLS?'DOWNLOAD_HLS':'DOWNLOAD_DIRECT',
-      jobId: dlId,
-      m3u8Url: isHLS?url:undefined,
-      url: isHLS?undefined:url,
-      headers: hdrs,
-      filename,
-    },(m)=>{
-      notify(dlId,{loaded:m.loaded,total:m.total,statusText:m.statusText,done:false});
-    });
-    notify(dlId,{loaded:1,total:1,done:true,statusText:'¡Completado!'+(result.note?` (${result.note})`:''),localPath:result.outputPath});
-    return;
-  } catch(e) {
-    delete activeNativePorts[dlId];
-    if (e.cancelled) { notify(dlId,{cancelled:true,error:'Cancelado',done:false}); return; }
-    if (e.code!=='NO_NATIVE_HOST') {
-      notify(dlId,{error:e.message,done:false});
-      console.error('[KC] native host error:',e);
-      return;
+    const entries=capturedByTab[tabId]||(await chrome.storage.local.get(`tab_${tabId}`))[`tab_${tabId}`]||[];
+    const entry=entries.find(e=>e.url===url)||entries.find(e=>e.url===captureUrl);
+    const route=KrakenEngine.plan(url,entry?.contentType||'');
+    if(route.engine==='yt-dlp'){
+      const tab=await chrome.tabs.get(tabId);
+      const canonical=KrakenEngine.youtubePage(url);
+      if(!authorized||canonical!==KrakenEngine.youtubePage(tab.url))throw Error('Selecciona el vídeo en su página y confirma que tienes autorización para descargarlo.');
+      notify(dlId,{statusText:'yt-dlp: comprobando vídeo público autorizado...',unit:'bytes'});
+      const result=await tryNativeDownload(dlId,{type:'DOWNLOAD_YOUTUBE',jobId:dlId,url:canonical,filename,authorized:true},m=>notify(dlId,{loaded:m.loaded,total:m.total,statusText:m.statusText,unit:m.unit,etaSeconds:m.etaSeconds,mediaSpeed:m.mediaSpeed,done:false}));
+      notify(dlId,{loaded:1,total:1,done:true,statusText:'Completado (yt-dlp)',localPath:result.outputPath});return;
     }
-    console.warn('[KC] Host nativo no encontrado, usando método zip de respaldo.');
-  }
-
-  try {
-    if (isHLS) await downloadHLS(dlId,url,tabId,filename);
-    else       await downloadDirect(dlId,url,tabId,filename);
-  } catch(e) {
-    const msg = e?.message || (e?.type==='error' ? 'Fallo de lectura/red (revisa la consola)' : String(e));
-    notify(dlId,{error:msg,done:false});
-    console.error('[KC]',e);
+    if(route.engine==='browser-staged'){
+      const result=await downloadWebMedia(dlId,url,filename,true);
+      notify(dlId,{loaded:1,total:1,done:true,statusText:'Completado (MP4 directo)',localPath:result.localPath});return;
+    }
+    if(route.engine==='native'){
+      if(cancelFlags[dlId])throw Object.assign(Error('Cancelado'),{cancelled:true});
+      notify(dlId,{statusText:'DASH: Native Host / FFmpeg',unit:'media_seconds'});
+      // Standard public/authorized DASH, with FFmpeg's existing security checks.
+      // Do not export captured cookies or spoof request headers to the host.
+      const result=await tryNativeDownload(dlId,{type:'DOWNLOAD_DASH',jobId:dlId,url,filename,duration,headers:{}},m=>notify(dlId,{loaded:m.loaded,total:m.total,statusText:m.statusText,unit:m.unit,etaSeconds:m.etaSeconds,mediaSpeed:m.mediaSpeed,done:false}));
+      notify(dlId,{loaded:1,total:1,done:true,statusText:'Completado (FFmpeg DASH)',localPath:result.outputPath});return;
+    }
+    notify(dlId,{loaded:0,total:0,statusText:'Motor LibAV: comprobando HLS...',done:false});
+    try {
+      const result=await downloadWebMedia(dlId,url,filename);
+      notify(dlId,{loaded:1,total:1,done:true,statusText:'Completado ('+result.engine+')',localPath:result.localPath});
+    } catch (e) {
+      // Only a missing local demuxer can select the conventional HLS fallback.
+      // Never retry access denials, transport errors or nonstandard segment URLs.
+      if(e.code!=='HLS_NATIVE_STANDARD'||cancelFlags[dlId]||e.cancelled)throw e;
+      notify(dlId,{loaded:0,total:0,statusText:'HLS estándar: FFmpeg nativo (LibAV sin MPEG-TS)',unit:'media_seconds',done:false});
+      const result=await tryNativeDownload(dlId,{type:'DOWNLOAD_HLS_STANDARD_TS',jobId:dlId,url,filename,duration},m=>notify(dlId,{loaded:m.loaded,total:m.total,statusText:m.statusText,unit:m.unit,etaSeconds:m.etaSeconds,mediaSpeed:m.mediaSpeed,done:false}));
+      notify(dlId,{loaded:1,total:1,done:true,statusText:'Completado (FFmpeg HLS)',localPath:result.outputPath});
+    }
+  }catch(e){
+    if(e.cancelled||cancelFlags[dlId]){notify(dlId,{cancelled:true,error:'Cancelado',done:false});return;}
+    notify(dlId,{error:e.code==='NO_NATIVE_HOST'?'Native Host: '+(e.detail||'sin conexión')+'. Comprueba el ID de esta extensión, ejecuta install.bat o install.sh de esta misma carpeta y recarga Kraken.':e.message,done:false});
   }
 }
 
 // ── TABS ──────────────────────────────────────────────────────────────────────
 chrome.tabs.onRemoved.addListener((tabId)=>{
   delete capturedByTab[tabId];
+  clearUI(tabId);
   chrome.storage.local.remove(`tab_${tabId}`);
 });
 chrome.tabs.onUpdated.addListener((tabId,changeInfo)=>{
   if(changeInfo.status==='loading'){
     delete capturedByTab[tabId];
+    clearUI(tabId);
     chrome.storage.local.remove(`tab_${tabId}`);
     chrome.action.setBadgeText({text:'',tabId});
   }
 });
 
 chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{
-  if(msg.type==='GET_CAPTURES'){sendResponse({captures:capturedByTab[msg.tabId]||[]});return true;}
+  if(msg.type==='GET_CAPTURES'){
+    (async()=>{
+      const tab=await chrome.tabs.get(msg.tabId).catch(()=>null);
+      const url=KrakenEngine.youtubePage(tab?.url);
+      if(url){
+        sendResponse({captures:[{url,contentType:'video/youtube',pageTitle:(tab.title||'Vídeo de YouTube').replace(/\s*-\s*YouTube$/i,''),time:'',timestamp:0}]});return;
+      }
+      const data=await chrome.storage.local.get(`tab_${msg.tabId}`);
+      sendResponse({captures:groupCaptures(capturedByTab[msg.tabId]||data[`tab_${msg.tabId}`]||[])});
+    })().catch(()=>sendResponse({captures:[]}));
+    return true;
+  }
+  if(msg.type==='GET_DOWNLOADS'){
+    chrome.storage.local.get(null,data=>{
+      const downloads=Object.entries(data).filter(([k])=>k.startsWith('download_')).map(([,v])=>v);
+      sendResponse({downloads});
+    });
+    return true;
+  }
+  if(msg.type==='GET_QUALITIES'){
+    const tabId=msg.tabId,url=msg.url;
+    const entry=(capturedByTab[tabId]||[]).find(e=>e.url===url);
+    if(!entry||!isM3U8(url)){sendResponse({qualities:[],related:[]});return;}
+    const ttl=entry.qualityError?30000:300000;
+    if(entry.qualityCheckedAt&&Date.now()-entry.qualityCheckedAt<ttl){sendResponse({qualities:entry.qualities||[],related:entry.related||[],qualityCheckedAt:entry.qualityCheckedAt,qualityError:entry.qualityError});return;}
+    const key=tabId+'\n'+url;
+    if(!qualityInflight.has(key)){
+      const task=(async()=>{
+        let result;
+        try {
+          const r=await bgFetch(url);if(!r.ok)throw Error('HTTP '+r.status);
+          const lines=(await r.text()).split(/\r?\n/).map(x=>x.trim());
+          if(lines[0]!=='#EXTM3U')throw Error('Playlist inválida');
+          const qualities=[],related=[];
+          for(const line of lines)if(line.startsWith('#EXT-X-MEDIA:')){const uri=line.match(/(?:^|,)URI="([^"]+)"/i)?.[1];if(uri)related.push(new URL(uri,url).href);}
+          for(let i=0;i<lines.length;i++)if(lines[i].startsWith('#EXT-X-STREAM-INF:')){
+            const rel=lines.slice(i+1).find(x=>x&&!x.startsWith('#'));if(!rel)continue;
+            const resolution=lines[i].match(/RESOLUTION=(\d+x\d+)/i)?.[1], bandwidth=lines[i].match(/(?:[:,])BANDWIDTH=(\d+)/i)?.[1];
+            qualities.push({url:new URL(rel,url).href,label:resolution||(bandwidth?(+bandwidth/1000000).toFixed(1)+' Mbps':'Variante')});
+          }
+          result={qualities,related,qualityCheckedAt:Date.now(),qualityError:false};
+        }catch(e){result={qualities:entry.qualities||[],related:entry.related||[],qualityCheckedAt:Date.now(),qualityError:true};}
+        if((capturedByTab[tabId]||[]).includes(entry)){Object.assign(entry,result);await chrome.storage.local.set({[`tab_${tabId}`]:capturedByTab[tabId]});refreshBadge(tabId);}
+        return result;
+      })().finally(()=>qualityInflight.delete(key));
+      qualityInflight.set(key,task);
+    }
+    qualityInflight.get(key).then(sendResponse,()=>sendResponse({qualities:[],related:[]}));return true;
+  }
   if(msg.type==='CLEAR_TAB'){
     delete capturedByTab[msg.tabId];
+    clearUI(msg.tabId);
     chrome.storage.local.remove(`tab_${msg.tabId}`);
     chrome.action.setBadgeText({text:'',tabId:msg.tabId});
     sendResponse({ok:true});return true;
   }
   if(msg.type==='START_DOWNLOAD'){
-    startDownload(msg.tabId,msg.url,msg.filename,msg.dlId).catch(console.error);
+    const isYoutube=KrakenEngine.youtubePage(msg.url);
+    if(isYoutube && (sender.url!==chrome.runtime.getURL('popup.html')||msg.authorized!==true)){sendResponse({ok:false});return true;}
+    startDownload(msg.tabId,msg.url,msg.filename,msg.dlId,msg.captureUrl,msg.duration,msg.authorized===true).catch(console.error);
     sendResponse({ok:true});return true;
   }
   if(msg.type==='CANCEL_DOWNLOAD'){
     cancelFlags[msg.dlId]=true;
+    if(webPorts[msg.dlId])try{webPorts[msg.dlId].postMessage({type:"cancel"});}catch{}
     const port=activeNativePorts[msg.dlId];
     if (port) { try{ port.postMessage({type:'CANCEL',jobId:msg.dlId}); }catch{} }
     sendResponse({ok:true});return true;

@@ -1,0 +1,11 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const p=require('../kraken-catcher/lib/presentation-state.js');
+const e=(name,extra={})=>({url:'https://example.test/asset/'+name,contentType:'application/vnd.apple.mpegurl',...extra});
+test('video master and variant share one card and retain aliases',()=>{const a=e('video.m3u8?x=1'),b=e('video-v1-a1.m3u8?x=1');const r=p.group([b,a]);assert.equal(r.length,1);assert.equal(r[0].url,a.url);assert.ok(r[0].aliases.includes(b.url));});
+test('explicit manifest links group variants even with different paths',()=>{const b=e('other.m3u8?y=2'),a=e('playlist.m3u8',{qualityCheckedAt:1,qualities:[{url:p.pathKey(b.url),label:'720p'}]});assert.equal(p.group([a,b]).length,1);});
+test('confirmed media playlists and different directories remain separate',()=>{assert.equal(p.group([e('video.m3u8',{qualityCheckedAt:1}),e('video-v1-a1.m3u8')]).length,2);assert.equal(p.group([e('master.m3u8'),e('index_1080.m3u8',{url:'https://example.test/other/index_1080.m3u8'})]).length,2);});
+test('a temporary metadata failure does not erase title, poster, duration or frames',()=>{const old={hasVideo:true,pageTitle:'Example',poster:'data:image/jpeg;base64,abc',duration:15,height:1080,frames:['a','b']};assert.deepEqual(p.mergeMeta(old,{hasVideo:false,pageTitle:'Blank'}),old);assert.deepEqual(p.mergeMeta(old,{hasVideo:true,pageTitle:'',poster:'',duration:0,frames:[]}),old);assert.equal(p.mergeMeta(old,{hasVideo:true,height:720}).height,720);});
+test('web app manifests are excluded, DASH remains',()=>{assert.equal(p.group([e('manifest',{contentType:'application/manifest+json'}),e('manifest.mpd',{contentType:'application/dash+xml'})]).length,1);});
+test('hours display correctly and URL keys ignore ephemeral query strings',()=>{assert.equal(p.formatTime(21762),'6:02:42');assert.equal(p.formatTime(69),'1:09');assert.equal(p.pathKey(e('video.m3u8?x=1').url),p.pathKey(e('video.m3u8?x=2').url));});
+
+test('subtitle and thumbnail VTT resources never become video cards',()=>{const r=p.group([e('splash.vtt',{contentType:'text/vtt; charset=utf-8'}),e('subtitles',{contentType:'application/ttml+xml'}),e('raw',{contentType:'video/mp4'})]);assert.equal(r.length,1);assert.equal(r[0].contentType,'video/mp4');});

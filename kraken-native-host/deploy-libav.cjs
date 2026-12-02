@@ -1,0 +1,14 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path');
+const src=path.join(__dirname,'node_modules','libav.js');
+const dst=path.join(__dirname,'..','kraken-catcher','vendor','libav');
+const version=JSON.parse(fs.readFileSync(path.join(src,'package.json'),'utf8')).version;
+if(version!=='6.11.9')throw Error('Version LibAV inesperada: '+version);
+const dist=path.join(src,'dist');
+const files=fs.readdirSync(dist).filter(n=>/^libav-(?:[\d.]+-)?default-cli\.(?:js|wasm\.js|wasm\.wasm|thr\.js|thr\.wasm|asm\.js)$/.test(n));
+if(!files.includes('libav-default-cli.js')||!files.some(n=>n.endsWith('.wasm.wasm'))||!files.some(n=>n.endsWith('.wasm.js')))throw Error('Distribucion WASM incompleta');
+for(const n of ['libav-default-cli.js','libav-6.11.9.0.2-default-cli.wasm.js','libav-6.11.9.0.2-default-cli.wasm.wasm'])if(!files.includes(n))throw Error('Falta dependencia: '+n);
+fs.mkdirSync(dst,{recursive:true});
+for(const n of files)fs.copyFileSync(path.join(dist,n),path.join(dst,n));
+for(const n of ['README.md','package.json','LICENSE','COPYING'])if(fs.existsSync(path.join(src,n)))fs.copyFileSync(path.join(src,n),path.join(dst,n));
+console.log('LibAV '+version+' desplegado en la extension: '+files.length+' archivos');
